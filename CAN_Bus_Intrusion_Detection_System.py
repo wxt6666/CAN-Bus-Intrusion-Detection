@@ -16,7 +16,7 @@ import seaborn as sns
 import os
 import json
 import torch.nn.init as init
-
+import joblib 
 # configure logging
 logging.basicConfig(
    level=logging.INFO,
@@ -196,24 +196,36 @@ def plot_confusion_matrix(cm, save_dir='plots'):
 
 #8.16看到这里
 def format_metrics(metrics):
-   total_support = sum(metrics[label]['support'] for label in ['0.0', '1.0'])
-   return (
-       f"\n{'='*60}\n"
-       f"{'Class':>10} {'Precision':>12} {'Recall':>10} {'F1-Score':>10} {'Support':>10}\n"
-       f"{'-'*60}\n"
-       f"{'Normal':>10} {metrics['0.0']['precision']:>12.4f} {metrics['0.0']['recall']:>10.4f} "
-       f"{metrics['0.0']['f1-score']:>10.4f} {metrics['0.0']['support']:>10.0f}\n"
-       f"{'Attack':>10} {metrics['1.0']['precision']:>12.4f} {metrics['1.0']['recall']:>10.4f} "
-       f"{metrics['1.0']['f1-score']:>10.4f} {metrics['1.0']['support']:>10.0f}\n"
-       f"{'-'*60}\n"
-       f"{'Total':>10} {'':<12} {'':>10} {'':>10} {total_support:>10.0f}\n"
-       f"{'Accuracy':>10} {'':<12} {'':>10} {metrics['accuracy']:>10.4f}\n"
-       f"{'Macro Avg':>10} {metrics['macro avg']['precision']:>12.4f} "
-       f"{metrics['macro avg']['recall']:>10.4f} {metrics['macro avg']['f1-score']:>10.4f}\n"
-       f"{'Wtd Avg':>10} {metrics['weighted avg']['precision']:>12.4f} "
-       f"{metrics['weighted avg']['recall']:>10.4f} {metrics['weighted avg']['f1-score']:>10.4f}\n"
-       f"{'='*60}\n"
-   )
+    """
+    一个更智能的格式化函数，能自动识别分类标签。
+    """
+    # 自动从字典中找出分类标签 (排除 'accuracy', 'macro avg', 'weighted avg')
+    class_labels = [label for label in metrics.keys() if label not in ['accuracy', 'macro avg', 'weighted avg']]
+    
+    # 假设第一个标签是 'Normal' (或 '0.0')，第二个是 'Attack' (或 '1.0')
+    # 你可以根据需要调整这里的逻辑，但通常按字母顺序或数字顺序即可
+    normal_label = class_labels[0]
+    attack_label = class_labels[1]
+
+    total_support = metrics[normal_label]['support'] + metrics[attack_label]['support']
+    
+    return (
+        f"\n{'='*60}\n"
+        f"{'Class':>10} {'Precision':>12} {'Recall':>10} {'F1-Score':>10} {'Support':>10}\n"
+        f"{'-'*60}\n"
+        f"{normal_label:>10} {metrics[normal_label]['precision']:>12.4f} {metrics[normal_label]['recall']:>10.4f} "
+        f"{metrics[normal_label]['f1-score']:>10.4f} {int(metrics[normal_label]['support']):>10}\n"
+        f"{attack_label:>10} {metrics[attack_label]['precision']:>12.4f} {metrics[attack_label]['recall']:>10.4f} "
+        f"{metrics[attack_label]['f1-score']:>10.4f} {int(metrics[attack_label]['support']):>10}\n"
+        f"{'-'*60}\n"
+        f"{'Total':>10} {'':<12} {'':>10} {'':>10} {int(total_support):>10}\n"
+        f"{'Accuracy':>10} {'':<12} {'':>10} {metrics['accuracy']:>10.4f}\n"
+        f"{'Macro Avg':>10} {metrics['macro avg']['precision']:>12.4f} "
+        f"{metrics['macro avg']['recall']:>10.4f} {metrics['macro avg']['f1-score']:>10.4f}\n"
+        f"{'Wtd Avg':>10} {metrics['weighted avg']['precision']:>12.4f} "
+        f"{metrics['weighted avg']['recall']:>10.4f} {metrics['weighted avg']['f1-score']:>10.4f}\n"
+        f"{'='*60}\n"
+    )
 
 def hex_to_int(x):
    try:
@@ -253,7 +265,7 @@ def process_data(df, sequence_length=5):
        sequences.append(X[i:i + sequence_length])
        labels.append(1 if any(y[i:i + sequence_length]) else 0)
    
-   return np.array(sequences), np.array(labels)
+   return np.array(sequences), np.array(labels), scaler #返回scaler以便后续使用
 
 def train_model(model, train_loader, val_loader, class_weights, epochs=20, patience=5):
    criterion = FocalLoss()
@@ -344,6 +356,74 @@ def train_model(model, train_loader, val_loader, class_weights, epochs=20, patie
    
    return train_losses, val_losses, metrics_history
 
+# ...existing code...
+def predict_new_data(csv_file_path, model_path='best_model.pth', scaler_path='scaler.pkl', sequence_length=5):
+    """
+    加载训练好的模型和Scaler，对新数据进行检测
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info(f"Starting inference on {csv_file_path} using {device}")
+
+    # 1. 加载 Scaler
+    if not os.path.exists(scaler_path):
+        logger.error("Scaler file not found! You must train the model first.")
+        return
+    scaler = joblib.load(scaler_path)
+
+    # 2. 加载模型
+    if not os.path.exists(model_path):
+        logger.error("Model file not found! You must train the model first.")
+        return
+    
+    # 初始化模型结构
+    model = CANIDS(input_dim=10).to(device)
+    # 加载权重
+    checkpoint = torch.load(model_path, map_location=device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval() # 切换到评估模式
+
+    # 3. 读取和预处理新数据
+    columns = ['Timestamp', 'CAN_ID', 'DLC'] + [f'DATA{i}' for i in range(8)] + ['Flag']
+    # 注意：实际场景中新数据可能没有 'Flag' 列，这里假设格式一致
+    df = pd.read_csv(csv_file_path, names=columns) # 根据实际情况调整读取参数
+    
+    features = []
+    for _, row in df.iterrows():
+        data = [hex_to_int(row[f'DATA{i}']) for i in range(8)]
+        features.append(data + [parse_timestamp(row['Timestamp']), hex_to_int(row['DLC'])])
+    
+    # 关键：使用加载的 scaler 进行 transform (不要 fit!)
+    X = scaler.transform(features)
+    X = np.clip(X, -3, 3)
+
+    # 生成序列
+    sequences = []
+    for i in range(len(X) - sequence_length + 1):
+        sequences.append(X[i:i + sequence_length])
+    
+    if len(sequences) == 0:
+        logger.warning("Data too short for sequence generation.")
+        return
+
+    X_tensor = torch.FloatTensor(np.array(sequences)).to(device)
+
+    # 4. 批量预测
+    predictions = []
+    batch_size = 128
+    with torch.no_grad():
+        for i in range(0, len(X_tensor), batch_size):
+            batch = X_tensor[i:i+batch_size]
+            output = model(batch)
+            preds = (output > 0.5).cpu().numpy().flatten()
+            predictions.extend(preds)
+    
+    # 5. 输出结果
+    attack_count = sum(predictions)
+    logger.info(f"Inference complete. Found {int(attack_count)} attacks in {len(predictions)} sequences.")
+    return predictions
+
+# ...existing code...
+
 def main():
    #数据加载与预处理
    logger.info("Loading and preprocessing data...")
@@ -369,8 +449,11 @@ def main():
    logger.info(f"Total records: {len(df)}")
    
    #数据分割与类别权重
-   X, y = process_data(df)
-   
+   X, y, scaler = process_data(df)
+
+   joblib.dump(scaler, 'scaler.pkl')  # 保存scaler以便后续使用
+   logger.info("Scaler saved to scaler.pkl")    
+
    num_normal = np.sum(y == 0)
    num_attack = np.sum(y == 1)
    class_weights = torch.tensor([1.0, num_normal/num_attack], dtype=torch.float32)
@@ -405,7 +488,7 @@ def main():
    train_losses, val_losses, metrics_history = train_model(model, train_loader, val_loader, class_weights, epochs=6, patience=3)
     # 测试集评估（最佳模型加载）
    logger.info("\nFinal Evaluation on Test Set:")
-   checkpoint = torch.load('best_model.pth', weights_only=True)
+   checkpoint = torch.load('best_model.pth', map_location=device) 
    model.load_state_dict(checkpoint['model_state_dict']) 
    model.eval()
     # 测试集预测
