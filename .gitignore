@@ -1,0 +1,23 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# IDE settings
+.vscode/
+.idea/
+
+# Anaconda/Virtual environments
+/F:/Anaconda/envs/csp/
+/venv/
+/env/
+
+# Generated files and plots
+/plots/
+*.png
+*.json
+*.pkl
+*.pth
+
+# Data files (if they are large)
+*.txt
+*.csv
